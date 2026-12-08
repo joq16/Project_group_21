@@ -1,0 +1,381 @@
+---
+title: "Group work"
+output: html_document
+date: "2026-11-24"
+---
+
+## 0. Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(edgeR)
+library(limma)
+library(ComplexHeatmap)
+library(circlize)      # colorRamp2
+library(cowplot) # plot_grid
+select <- dplyr::select
+filter <- dplyr::filter
+slice  <- dplyr::slice
+rename <- dplyr::rename
+count  <- dplyr::count
+
+knitr::opts_chunk$set(echo = TRUE, fig.width = 7, fig.height = 5)
+theme_set(theme_classic())
+
+# Vaste, benoemde kleuren (kleurenblind-vriendelijk), in alle figuren gebruikt
+col_region <- c(AnCg = "#66C2A5", DLPFC = "#FC8D62", nAcc = "#8DA0CB")
+col_diag   <- c(Control = "#999999", `Major Depression` = "#E78AC3",
+                `Bipolar Disorder` = "#A6D854", Schizophrenia = "#FFD92F")
+col_sex    <- c(F = "#E78AC3", M = "#66C2A5")
+```
+
+## 1. Data inlezen
+
+```{r read-data}
+readLines("GSE80655_metadata(1).csv", n = 3)
+readLines("GSE80655_counts(1).csv", n = 3)
+```
+
+De bestanden zijn komma-gescheiden met een header. Types leggen we bij het inlezen vast (c = character, f = factor, d = double). `donor_id` is een label en dus een factor.
+
+```{r read-data}
+meta <- read_csv("GSE80655_metadata(1).csv",
+                 col_types = "cccffdffddf") |>
+  mutate(diagnosis = factor(diagnosis, levels = names(col_diag)))  # Control = referentie
+
+counts <- read_csv("GSE80655_counts(1).csv", show_col_types = FALSE)
+```
+
+## 2. Structuur van de data
+
+```{r structure}
+dim(meta)      # verwacht 281 x 11
+dim(counts)    # verwacht 57905 x 282
+glimpse(meta)
+summary(meta)  # controleer: geen NA's bij diagnosis
+counts[1:5, 1:6]
+```
+## 3. Count matrix
+
+De count matrix heeft genen als rijen en samples als kolommen. De gen-ID's worden rijnamen, zodat de matrix enkel getallen bevat.
+
+```{r matrix}
+mat <- counts |>
+  column_to_rownames("gene_id") |>
+  as.matrix()
+
+dim(mat)                       # 57905 x 281
+anyDuplicated(rownames(mat))   # 0 = geen dubbele genen
+all(mat >= 0)                  # TRUE verwacht
+all(mat == round(mat))         # TRUE verwacht (ruwe counts)
+```
+## 4. Matrix en metadata koppelen
+
+```{r link}
+all(meta$description %in% colnames(mat))   # TRUE verwacht
+mat <- mat[, meta$description]             # zelfde volgorde als metadata
+stopifnot(all(colnames(mat) == meta$description))
+```
+## 5. Missing values
+
+```{r missing}
+colSums(is.na(meta))     # NA's per metadata-kolom
+sum(is.na(mat))          # NA's in de counts
+
+meta |>
+  filter(is.na(brain_pH)) |>
+  select(description, donor_id, brain_region, diagnosis, PMI)
+
+# Hebben die donoren pH in een ander sample?
+meta |>
+  filter(donor_id %in% donor_id[is.na(brain_pH)]) |>
+  select(description, donor_id, brain_region, brain_pH)
+
+# Is pH normaal gelijk voor alle samples van één donor?
+meta |>
+  group_by(donor_id) |>
+  summarise(n_distinct_pH = n_distinct(brain_pH, na.rm = TRUE)) |>
+  count(n_distinct_pH)
+
+table(meta$ethnicity)
+table(meta$sex)
+```
+
+Nullen in de counts betekenen "niet gedetecteerd" en worden niet geïmputeerd maar gefilterd. Voor `brain_pH` sluiten we de samples zonder pH enkel uit in modellen die pH gebruiken (en dan in al die modellen dezelfde).
+
+## 6. Verdeling van de metadata
+
+```{r metadata-stats}
+meta |>
+  summarise(across(c(age, PMI, brain_pH),
+                   list(mean = ~ mean(.x, na.rm = TRUE),
+                        sd = ~ sd(.x, na.rm = TRUE),
+                        median = ~ median(.x, na.rm = TRUE))))
+```
+
+```{r metadata-hist, fig.width=9, fig.height=3.5}
+meta |>
+  select(age, PMI, brain_pH) |>
+  pivot_longer(everything(), names_to = "variabele", values_to = "waarde") |>
+  ggplot(aes(waarde)) +
+  geom_histogram(bins = 25, fill = "grey40", colour = "white") +
+  facet_wrap(~ variabele, scales = "free") +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(x = NULL, y = "Aantal samples")
+```
+
+```{r metadata-box, fig.width=9, fig.height=4}
+meta |>
+  select(diagnosis, age, PMI, brain_pH) |>
+  pivot_longer(-diagnosis, names_to = "variabele", values_to = "waarde") |>
+  ggplot(aes(diagnosis, waarde, colour = diagnosis)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.4) +
+  facet_wrap(~ variabele, scales = "free_y") +
+  scale_colour_manual(values = col_diag) +
+  theme(legend.position = "none",
+        axis.text.x = element_text(angle = 30, hjust = 1)) +
+  labs(x = NULL, y = NULL)
+```
+
+Elke donor staat tot drie keer in `meta`, dus deze figuren tellen donoren meerdere keren mee. Dat is prima voor verkenning, maar vermeld het.
+
+## 7. Studiedesign
+
+```{r design}
+table(meta$brain_region, meta$diagnosis)
+
+meta |> count(donor_id, name = "n_samples") |> count(n_samples, name = "n_donors")
+
+# welke donoren missen een regio?
+meta |>
+  count(donor_id, brain_region) |>
+  pivot_wider(names_from = brain_region, values_from = n, values_fill = 0) |>
+  filter(AnCg == 0 | DLPFC == 0 | nAcc == 0)
+
+meta |> distinct(donor_id, diagnosis) |> nrow()               # 96 verwacht
+meta |> distinct(donor_id, diagnosis) |> count(diagnosis)
+```
+
+Eén donor levert tot drie samples. De echte steekproefgrootte is dus het aantal donoren, niet het aantal samples (pseudoreplicatie).
+
+## 8. Library size
+
+```{r libsize}
+libsize <- colSums(mat)
+summary(libsize / 1e6)
+sort(libsize)[1:5] / 1e6
+tibble(libsize = libsize / 1e6, region = meta$brain_region) |>
+  ggplot(aes(region, libsize, colour = region)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.4) +
+  scale_colour_manual(values = col_region) +
+  scale_y_continuous(limits = c(0, NA), expand = c(0, 0)) +
+  theme(legend.position = "none") +
+  labs(x = "Hersenregio", y = "Library size (miljoen getelde reads)")
+```
+## 9. Controle van samplelabels
+
+De gen-ID's moeten nog gecontroleerd worden op ensembl.org. De plot hieronder is de eindbevestiging.
+
+```{r label-check}
+sex_genes <- c(XIST = "ENSG00000229807", RPS4Y1 = "ENSG00000129824", KDM5D = "ENSG00000012817")
+sex_genes %in% rownames(mat)     # TRUE TRUE TRUE verwacht
+
+lc_raw <- cpm(mat, log = TRUE, prior.count = 1)
+
+meta |>
+  mutate(XIST   = lc_raw[sex_genes[["XIST"]], ],
+         RPS4Y1 = lc_raw[sex_genes[["RPS4Y1"]], ]) |>
+  ggplot(aes(XIST, RPS4Y1, colour = sex)) +
+  geom_point(alpha = 0.7) +
+  scale_colour_manual(values = col_sex) +
+  labs(x = "XIST (log2 CPM)", y = "RPS4Y1 (log2 CPM)")
+
+# Diagnose: letter in 'title' versus kolom 'diagnosis'
+meta <- meta |>
+  mutate(code = str_match(title, "_([CMBS])_")[, 2],
+         diag_from_title = recode(code, C = "Control", M = "Major Depression",
+                                  B = "Bipolar Disorder", S = "Schizophrenia"))
+table(meta$diagnosis, meta$diag_from_title)
+```
+## 10. Filteren
+
+Genen met zeer lage expressie bevatten weinig informatie en verhogen de multiple-testing-last. We behouden een gen als het in minstens 10% van de samples een expressie van minstens 1 CPM heeft. Het criterium gebruikt geen informatie over diagnose, regio of PMI.
+
+```{r filter}
+min_cpm     <- 1
+min_samples <- ceiling(0.10 * ncol(mat))
+
+dge_raw <- DGEList(counts = mat)
+keep    <- rowSums(cpm(dge_raw) >= min_cpm) >= min_samples
+dge     <- dge_raw[keep, , keep.lib.sizes = FALSE]
+
+n_genes_before <- nrow(dge_raw)
+n_genes_after  <- nrow(dge)
+c(voor = n_genes_before, na = n_genes_after)
+```
+
+We behielden `r n_genes_after` van de `r n_genes_before` genen (CPM ≥ `r min_cpm` in minstens `r min_samples` van de `r ncol(mat)` samples).
+## 11. Normalisatie (TMM)
+
+```{r normalize}
+dge <- calcNormFactors(dge, method = "TMM")
+summary(dge$samples$norm.factors)
+
+set.seed(1)
+idx <- sample(ncol(dge), 30)
+
+bind_rows(
+  as_tibble(cpm(dge$counts, log = TRUE, prior.count = 2)[, idx]) |> mutate(stap = "Voor TMM"),
+  as_tibble(cpm(dge,        log = TRUE, prior.count = 2)[, idx]) |> mutate(stap = "Na TMM")
+) |>
+  pivot_longer(-stap, names_to = "sample", values_to = "log2cpm") |>
+  mutate(stap = factor(stap, levels = c("Voor TMM", "Na TMM"))) |>
+  ggplot(aes(sample, log2cpm)) +
+  geom_boxplot(outlier.size = 0.3, fill = "grey80") +
+  facet_wrap(~ stap) +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  labs(x = "30 willekeurige samples", y = "log2 CPM")
+```
+
+```{r tmm-extremes}
+nf <- dge$samples$norm.factors
+names(nf) <- rownames(dge$samples)
+
+meta |>
+  mutate(norm_factor = nf[description],
+         libsize_M   = libsize[description] / 1e6) |>
+  arrange(norm_factor) |>
+  select(description, donor_id, brain_region, diagnosis, age, PMI, brain_pH,
+         norm_factor, libsize_M) |>
+  slice(c(1:6, (n() - 4):n()))     # 6 laagste en 5 hoogste factoren
+```
+## 12. Log-transformatie
+
+```{r log, fig.width=8, fig.height=3.5}
+logcpm <- cpm(dge, log = TRUE, prior.count = 2)
+dim(logcpm)
+
+bind_rows(
+  tibble(waarde = cpm(dge)[, 1],  schaal = "CPM (sample 1)"),
+  tibble(waarde = logcpm[, 1],    schaal = "log2 CPM (sample 1)")
+) |>
+  mutate(schaal = factor(schaal, levels = c("CPM (sample 1)", "log2 CPM (sample 1)"))) |>
+  ggplot(aes(waarde)) +
+  geom_histogram(bins = 50, fill = "grey40", colour = "white") +
+  facet_wrap(~ schaal, scales = "free") +
+  labs(x = NULL, y = "Aantal genen")
+```
+## 13. PCA
+
+PCA is uitgevoerd op log-CPM **zonder** schaling, zodat sterk variabele genen zwaarder wegen.
+
+```{r pca}
+pca <- prcomp(t(logcpm))
+var_expl <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+
+pc <- bind_cols(meta, as_tibble(pca$x[, 1:5])) |>
+  mutate(log_libsize = log10(libsize[description]))
+
+tibble(PC = factor(1:10), var = var_expl[1:10]) |>
+  ggplot(aes(PC, var)) +
+  geom_col(fill = "grey40") +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(x = "Principale component", y = "% variantie")
+```
+
+```{r pca-plots, fig.width=10, fig.height=7}
+pc_base <- function(colour_var) {
+  ggplot(pc, aes(PC1, PC2, colour = .data[[colour_var]])) +
+    geom_point(alpha = 0.7) +
+    labs(x = paste0("PC1 (", var_expl[1], "%)"),
+         y = paste0("PC2 (", var_expl[2], "%)"), colour = colour_var)
+}
+
+p_region <- pc_base("brain_region") + scale_colour_manual(values = col_region)
+p_diag   <- pc_base("diagnosis")    + scale_colour_manual(values = col_diag)
+p_sex    <- pc_base("sex")          + scale_colour_manual(values = col_sex)
+p_pmi    <- pc_base("PMI")          + scale_colour_viridis_c()
+p_ph     <- pc_base("brain_pH")     + scale_colour_viridis_c()
+p_lib    <- pc_base("log_libsize")  + scale_colour_viridis_c()
+
+fig_pca_cat  <- plot_grid(p_region, p_diag, p_sex, ncol = 2, labels = "AUTO")
+fig_pca_cont <- plot_grid(p_pmi, p_ph, p_lib, ncol = 2, labels = "AUTO")
+fig_pca_cat
+fig_pca_cont
+```
+
+```{r pca-cor}
+cor(as.data.frame(pc[, paste0("PC", 1:5)]),
+    as.data.frame(pc[, c("age", "PMI", "brain_pH", "log_libsize")]),
+    use = "pairwise.complete.obs")
+```
+## 14. Outliers
+
+We verwijderen niets enkel op basis van een lage TMM-factor of een positie in de PCA. Eerst onderzoeken we waarom een sample afwijkt.
+
+```{r outliers}
+# (a) Waar liggen de samples met de laagste TMM-factoren in de PCA?
+low_tmm <- names(sort(nf))[1:4]
+
+pc |>
+  filter(description %in% low_tmm) |>
+  select(description, donor_id, brain_region, diagnosis, PC1, PC2)
+
+pc |>
+  mutate(low_tmm = description %in% low_tmm) |>
+  ggplot(aes(PC1, PC2, colour = low_tmm)) +
+  geom_point(alpha = 0.7) +
+  scale_colour_manual(values = c(`FALSE` = "grey70", `TRUE` = "#B2182B")) +
+  labs(colour = "Laagste 4 TMM-factoren")
+
+# (b) Z-score regel: samples ver van hun eigen regio op PC1 of PC2
+pc |>
+  group_by(brain_region) |>
+  mutate(z_PC1 = as.numeric(scale(PC1)),
+         z_PC2 = as.numeric(scale(PC2))) |>
+  ungroup() |>
+  filter(abs(z_PC1) > 3 | abs(z_PC2) > 3) |>
+  select(description, donor_id, brain_region, diagnosis, PMI, brain_pH, z_PC1, z_PC2)
+```
+## 15. Heatmap (standaardisatie enkel voor visualisatie)
+
+ComplexHeatmap schaalt niet zelf, dus we standaardiseren per gen vooraf. De kleurschaal is vast (`colorRamp2`), zodat uitschieters de kleuren niet verstoren. De volgorde van de samples komt uit de clustering en is niet vooraf op regio gesplitst, want een QC-heatmap moet laten zien of samples vanzelf op biologie clusteren.
+
+```{r heatmap, fig.height=7}
+top   <- order(apply(logcpm, 1, var), decreasing = TRUE)[1:500]
+mat_z <- t(scale(t(logcpm[top, ])))
+
+col_fun <- colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B"))
+
+ha <- HeatmapAnnotation(
+  Regio    = meta$brain_region,
+  Diagnose = meta$diagnosis,
+  Geslacht = meta$sex,
+  col = list(Regio = col_region, Diagnose = col_diag, Geslacht = col_sex)
+)
+
+Heatmap(mat_z, name = "z-score", col = col_fun,
+        top_annotation = ha,
+        show_row_names = FALSE, show_column_names = FALSE,
+        show_row_dend = FALSE,
+        clustering_distance_columns = "pearson",
+        clustering_distance_rows    = "pearson",
+        clustering_method_columns   = "ward.D2",
+        row_title = "500 meest variabele genen", column_title = "Samples")
+```
+## 16. Figuren en data bewaren
+
+```{r save-figs, eval=FALSE}
+dir.create("figures", showWarnings = FALSE)
+ggsave("figures/pca_categorical.pdf", fig_pca_cat,  width = 10, height = 7, useDingbats = FALSE)
+ggsave("figures/pca_continuous.pdf",  fig_pca_cont, width = 10, height = 7, useDingbats = FALSE)
+```
+
+```{r save}
+saveRDS(list(meta = meta, dge = dge, logcpm = logcpm, libsize = libsize),
+        "preprocessed.rds")
+```
+
+
