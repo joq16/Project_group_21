@@ -1,0 +1,542 @@
+---
+title: "Part 1 – Data exploration, preprocessing and quality control (GSE80655)"
+author: "Group 21"
+---
+
+# Part 1: Data exploration, preprocessing and quality control
+
+This analysis follows:
+- Data exploration (structure, variable types, missing values, study design)
+- Checking the sample labels
+- Preprocessing (filtering, TMM normalisation, log transformation)
+- Quality control (PCA, outliers, heatmap)
+
+**Aim of Part 1:** explore the dataset, detect and handle quality problems, preprocess the data with justified choices, and check every step with visualisations.
+
+**Dataset.** GSE80655 (Ramaker et al., 2017) contains RNA-seq read counts of post-mortem brain tissue from 96 donors: 24 controls and 24 donors each with major depression (MDD), bipolar disorder (BD) and schizophrenia (SCZ). Up to three brain regions were sampled per donor: the dorsolateral prefrontal cortex (DLPFC), the anterior cingulate cortex (AnCg) and the nucleus accumbens (nAcc).
+
+## 0. Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(edgeR)
+library(limma)
+library(ComplexHeatmap)
+library(circlize)      # colorRamp2
+library(cowplot)       # plot_grid
+select <- dplyr::select
+filter <- dplyr::filter
+slice  <- dplyr::slice
+rename <- dplyr::rename
+count  <- dplyr::count
+
+knitr::opts_chunk$set(echo = TRUE, fig.width = 7, fig.height = 5)
+theme_set(theme_classic())
+
+counts_file <- "GSE80655_counts.csv"
+meta_file   <- "GSE80655_metadata.csv"
+
+# Fixed, colour-blind-friendly colours, used in all figures
+col_region <- c(AnCg = "#66C2A5", DLPFC = "#FC8D62", nAcc = "#8DA0CB")
+col_diag   <- c(Control = "#999999", `Major Depression` = "#E78AC3",
+                `Bipolar Disorder` = "#A6D854", Schizophrenia = "#FFD92F")
+col_sex    <- c(F = "#E78AC3", M = "#66C2A5")
+```
+
+## 1. Reading the data
+
+Before reading the files, we look at the first lines to check the separator and the header.
+
+```{r peek}
+readLines(meta_file, n = 3)
+substr(readLines(counts_file, n = 2), 1, 200)
+```
+
+Both files are comma-separated with a header. Variable types are fixed when reading the data (c = character, f = factor, d = double), instead of letting R guess them. `donor_id` is a label and therefore a factor, not a number.
+
+```{r read-data}
+meta <- read_csv(meta_file, col_types = "cccffdffddf") |>
+  mutate(diagnosis = factor(diagnosis, levels = names(col_diag)))  # Control = reference
+
+counts <- read_csv(counts_file, show_col_types = FALSE)
+```
+
+## 2. Structure of the data
+
+```{r structure}
+dim(meta)      # expected 281 x 11
+dim(counts)    # expected 57905 x 282 (gene_id + 281 samples)
+glimpse(meta)
+summary(meta)
+counts[1:5, 1:6]
+```
+
+**Variable types:** diagnosis, brain_region, sex and ethnicity are nominal (sex is binary), donor_id is a nominal code, age is discrete (whole years), PMI and brain_pH are continuous, the read counts (the features) are discrete.
+
+The metadata contain 281 samples (rows) and 11 variables. The count matrix contains 57,905 genes (Ensembl IDs) and one column per sample. The samples are the observations, the genes are the features.
+
+## 3. Count matrix
+
+The gene IDs become row names, so that the matrix contains only numbers.
+
+```{r matrix}
+mat <- counts |>
+  column_to_rownames("gene_id") |>
+  as.matrix()
+
+dim(mat)                       # 57905 x 281
+anyDuplicated(rownames(mat))   # 0 = no duplicated genes
+all(mat >= 0)                  # TRUE: no negative values
+all(mat == round(mat))         # TRUE: whole numbers (raw counts)
+```
+
+The count matrix contains no duplicated genes, no negative values and only whole numbers. These are therefore raw read counts.
+
+## 4. Linking the count matrix and the metadata
+
+Each column of the count matrix must correspond to the right row of the metadata. The column names of the counts match the `description` column (SL codes) of the metadata.
+
+```{r link}
+all(meta$description %in% colnames(mat))   # TRUE expected
+mat <- mat[, meta$description]             # same order as the metadata
+stopifnot(all(colnames(mat) == meta$description))
+```
+
+All 281 samples are present in both files. The columns of the count matrix were put in the same order as the metadata; `stopifnot()` stops the analysis if this is ever not the case.
+
+## 5. Missing values
+
+```{r missing}
+colSums(is.na(meta))     # NAs per metadata column
+sum(is.na(mat))          # NAs in the counts
+
+# Which samples lack a pH value?
+meta |>
+  filter(is.na(brain_pH)) |>
+  select(description, donor_id, brain_region, diagnosis, PMI)
+
+# Is pH identical for all samples of one donor? (1 value per donor expected)
+meta |>
+  group_by(donor_id) |>
+  summarise(n_distinct_pH = n_distinct(brain_pH, na.rm = TRUE)) |>
+  count(n_distinct_pH)
+```
+
+The count matrix contains no missing values. In the metadata, only `brain_pH` is missing, for three samples that all belong to one donor (4463). For all other donors, pH has one value that is identical in each region, as expected for a donor-level variable.
+
+**Decision: remove donor 4463.** The original study only included donors with an agonal factor score of 0 and a pH of at least 6.5, so pH is an **inclusion criterion**. Without a pH value we cannot verify whether this donor meets that criterion. pH is also needed as a covariate in later analyses. We consider the missing value missing completely at random and remove the donor (complete-case analysis); this is ~1% of the samples, so the loss of power is negligible.
+
+**Zero counts** are not missing values: they mean "not detected". They are not imputed; genes with mostly zeros are removed by filtering (section 10).
+
+```{r remove-donor}
+meta <- meta |> filter(!is.na(brain_pH)) |> droplevels()
+mat  <- mat[, meta$description]
+stopifnot(all(colnames(mat) == meta$description))
+dim(mat)                          # expected 57905 x 278
+n_distinct(meta$donor_id)         # expected 95
+```
+
+After removing donor 4463, the dataset contains 278 samples from 95 donors.
+
+### 5.1 Missing samples (incomplete design)
+
+With 95 donors × 3 regions, 285 samples would be expected, but there are 278. We do not impute samples, but check whether the donors with a missing region differ in tissue quality.
+
+```{r missing-regions}
+regions_per_donor <- meta |> count(donor_id, name = "n_regions")
+
+meta |>
+  count(donor_id, brain_region) |>
+  pivot_wider(names_from = brain_region, values_from = n, values_fill = 0) |>
+  filter(AnCg == 0 | DLPFC == 0 | nAcc == 0)        # expected 7 donors (5x nAcc, 2x DLPFC)
+
+donors <- meta |>
+  distinct(donor_id, .keep_all = TRUE) |>
+  left_join(regions_per_donor, by = "donor_id") |>
+  mutate(incomplete = n_regions < 3)
+
+donors |> group_by(incomplete) |>
+  summarise(n = n(), pH = mean(brain_pH), PMI = mean(PMI))
+wilcox.test(brain_pH ~ incomplete, data = donors)$p.value
+wilcox.test(PMI ~ incomplete, data = donors)$p.value
+```
+
+Seven donors lack one region (five the nAcc, two the DLPFC). These donors did not differ from the complete donors in brain pH (mean 6.90 in both groups, Wilcoxon p = 0.95) or PMI (22.8 vs 22.7 hours, p = 0.95). The missing samples therefore do not seem related to tissue quality, and were not imputed.
+
+## 6. Distribution of the metadata (per donor)
+
+Each donor appears up to three times in `meta`. For the distribution of donor characteristics we therefore use **one row per donor** (`donors`, 95 rows). Otherwise donors with three samples would be counted three times.
+
+```{r metadata-stats}
+nrow(donors)                      # 95
+table(donors$sex)                 # women are under-represented
+table(donors$ethnicity)
+
+donors |>
+  summarise(across(c(age, PMI, brain_pH),
+                   list(mean = mean, sd = sd, median = median, min = min, max = max)))
+```
+
+The 95 donors were aged 19–72 years (mean 46.9, SD 12.7), with a PMI of 6.3–44.3 hours (mean 22.7) and a brain pH of 6.52–7.39 (mean 6.90). The sample was predominantly male (75 men, 20 women) and Caucasian (88 of 95 donors).
+
+```{r metadata-hist, fig.width=9, fig.height=3.5}
+p_hist <- donors |>
+  select(age, PMI, brain_pH) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(value)) +
+  geom_histogram(bins = 20, fill = "grey40", colour = "white") +
+  facet_wrap(~ variable, scales = "free") +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(x = NULL, y = "Number of donors")
+p_hist
+```
+
+**Are the diagnostic groups comparable?** A variable that is associated with both diagnosis and gene expression is a potential **confounder** for later analyses.
+
+```{r metadata-box, fig.width=9, fig.height=4}
+p_box <- donors |>
+  select(diagnosis, age, PMI, brain_pH) |>
+  pivot_longer(-diagnosis, names_to = "variable", values_to = "value") |>
+  ggplot(aes(diagnosis, value, colour = diagnosis)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.5) +
+  facet_wrap(~ variable, scales = "free_y") +
+  scale_colour_manual(values = col_diag) +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 30, hjust = 1)) +
+  labs(x = NULL, y = NULL)
+p_box
+
+kruskal.test(age ~ diagnosis,      data = donors)$p.value
+kruskal.test(PMI ~ diagnosis,      data = donors)$p.value
+kruskal.test(brain_pH ~ diagnosis, data = donors)$p.value   # expected < 0.001
+donors |> group_by(diagnosis) |> summarise(median_pH = median(brain_pH))
+table(donors$diagnosis, donors$sex)
+fisher.test(table(donors$diagnosis, donors$sex))$p.value
+```
+
+Continuous variables are compared with a Kruskal–Wallis test (no normality assumed), sex with Fisher's exact test (suitable for small counts).
+
+Age (Kruskal–Wallis p = 0.25), PMI (p = 0.13) and sex (Fisher's exact test p = 0.25) did not differ significantly between the diagnostic groups, although women were few in every group (3–8 per group). Brain pH differed strongly (p = 2.4 × 10⁻⁵): the median pH was lower in bipolar disorder and schizophrenia (6.82) than in controls (6.92) and highest in major depression (7.06). Because pH also affects RNA quality and gene expression in post-mortem tissue, it is a **potential confounder** and must be taken into account in later analyses.
+
+## 7. Study design
+
+```{r design}
+table(meta$brain_region, meta$diagnosis)
+meta |> count(donor_id, name = "n_samples") |> count(n_samples, name = "n_donors")
+```
+
+The design is nearly balanced: 22–24 samples per diagnosis and region. 88 donors contribute three samples and 7 donors two samples.
+
+One donor contributes up to three samples. These samples are not independent: the real sample size is the number of donors, not the number of samples (**pseudoreplication**). Later analyses must take this into account, for example by analysing one region at a time (one sample per donor) or by keeping all samples of a donor together when splitting the data.
+
+## 8. Library size
+
+The library size is the total number of reads of a sample (sequencing depth).
+
+```{r libsize}
+libsize <- colSums(mat)
+summary(libsize / 1e6)
+sort(libsize)[1:5] / 1e6
+
+p_lib <- tibble(libsize = libsize / 1e6, region = meta$brain_region) |>
+  ggplot(aes(region, libsize, colour = region)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.5) +
+  scale_colour_manual(values = col_region) +
+  scale_y_continuous(limits = c(0, NA), expand = c(0, 0)) +
+  theme(legend.position = "none") +
+  labs(x = "Brain region", y = "Library size (million reads)")
+p_lib
+```
+
+Library sizes ranged from 11.7 to 73.2 million reads (median 41.0 million), a six-fold difference, and were similar across the three regions. No sample had a library size so small that it had to be removed. Raw counts can therefore not be compared directly between samples; this is corrected by normalisation (section 11).
+
+## 9. Checking the sample labels
+
+Swapped or mislabelled samples would distort every comparison. We compare the metadata with something independent: the biology in the data itself.
+
+- **Sex:** XIST is only expressed in women, RPS4Y1 (Y chromosome) only in men.
+- **Diagnosis:** the letter in the sample title (C, M, B, S) compared with the `diagnosis` column.
+
+```{r label-check}
+sex_genes <- c(XIST = "ENSG00000229807", RPS4Y1 = "ENSG00000129824", KDM5D = "ENSG00000012817")
+sex_genes %in% rownames(mat)     # TRUE TRUE TRUE
+
+lc_raw <- cpm(mat, log = TRUE, prior.count = 1)
+
+sex_check <- meta |>
+  mutate(XIST     = lc_raw[sex_genes[["XIST"]], ],
+         RPS4Y1   = lc_raw[sex_genes[["RPS4Y1"]], ],
+         sex_pred = if_else(RPS4Y1 > XIST, "M", "F"))
+table(recorded = sex_check$sex, predicted = sex_check$sex_pred)   # only the diagonal expected
+
+p_sex <- ggplot(sex_check, aes(XIST, RPS4Y1, colour = sex)) +
+  geom_point(alpha = 0.7) +
+  scale_colour_manual(values = col_sex) +
+  labs(x = "XIST (log2 CPM)", y = "RPS4Y1 (log2 CPM)", colour = "Recorded sex")
+p_sex
+
+meta <- meta |>
+  mutate(code = str_match(title, "_([CMBS])_")[, 2],
+         diag_from_title = recode(code, C = "Control", M = "Major Depression",
+                                  B = "Bipolar Disorder", S = "Schizophrenia"))
+table(meta$diagnosis, meta$diag_from_title)
+sum(as.character(meta$diagnosis) != meta$diag_from_title)          # 0 expected
+```
+
+The sex predicted from XIST and RPS4Y1 matched the recorded sex for all 278 samples: women had high XIST and no RPS4Y1 expression, men the opposite. The diagnosis code in the sample title also matched the `diagnosis` column for all samples. There is therefore no evidence of swapped or mislabelled samples.
+
+## 10. Filtering
+
+Genes with very low expression carry little information, are measured with much noise and increase the multiple-testing burden. We keep a gene if it has at least 1 CPM (count per million) in at least 10% of the samples. CPM corrects for library size, so the threshold means the same in every sample. 10% is small enough to keep genes that are expressed in only one region (each region is about one third of the samples). This criterion uses no information on diagnosis, region or any other label.
+
+```{r filter}
+min_cpm     <- 1
+min_samples <- ceiling(0.10 * ncol(mat))     # 28 of 278
+
+dge_raw <- DGEList(counts = mat)
+keep    <- rowSums(cpm(dge_raw) >= min_cpm) >= min_samples
+dge     <- dge_raw[keep, , keep.lib.sizes = FALSE]
+
+sum(rowSums(mat) == 0)                                   # genes with zero counts everywhere
+c(before = nrow(dge_raw), after = nrow(dge))             # expected 57905 -> 18316
+round(100 * nrow(dge) / nrow(dge_raw), 1)                # % of genes kept
+round(100 * sum(mat[keep, ]) / sum(mat), 2)              # % of reads kept
+```
+
+We kept `r nrow(dge)` of the `r nrow(dge_raw)` genes (CPM ≥ `r min_cpm` in at least `r min_samples` of the `r ncol(mat)` samples).
+
+After filtering, 18,316 of the 57,905 genes (31.6%) were retained. 1,987 genes had zero counts in all samples. Although two thirds of the genes were removed, the retained genes contain 99.72% of all reads: the removed genes carry almost no information. `keep.lib.sizes = FALSE` recalculates the library sizes with only the retained genes.
+
+## 11. Normalisation (TMM)
+
+Library sizes differ up to six-fold. TMM (trimmed mean of M-values) corrects for this sequencing depth and for differences in RNA composition (samples in which a few very highly expressed genes or many mitochondrial reads take up a large part of the reads).
+
+```{r normalize}
+dge <- calcNormFactors(dge, method = "TMM")
+summary(dge$samples$norm.factors)
+
+set.seed(1)
+idx <- sample(ncol(dge), 30)
+
+p_tmm <- bind_rows(
+  as_tibble(cpm(dge$counts, log = TRUE, prior.count = 2)[, idx]) |> mutate(step = "Before TMM"),
+  as_tibble(cpm(dge,        log = TRUE, prior.count = 2)[, idx]) |> mutate(step = "After TMM")
+) |>
+  pivot_longer(-step, names_to = "sample", values_to = "log2cpm") |>
+  mutate(step = factor(step, levels = c("Before TMM", "After TMM"))) |>
+  ggplot(aes(sample, log2cpm)) +
+  geom_boxplot(outlier.size = 0.3, fill = "grey80") +
+  facet_wrap(~ step) +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  labs(x = "30 random samples", y = "log2 CPM")
+p_tmm
+```
+
+**Reading this plot.** Each boxplot is one sample. After a good normalisation, the medians and boxes of the samples lie at the same height.
+
+```{r tmm-extremes}
+nf <- setNames(dge$samples$norm.factors, rownames(dge$samples))
+
+meta |>
+  mutate(norm_factor = nf[description], libsize_M = libsize[description] / 1e6) |>
+  arrange(norm_factor) |>
+  select(description, donor_id, brain_region, diagnosis, age, PMI, brain_pH, norm_factor, libsize_M) |>
+  slice(c(1:6, (n() - 4):n()))     # 6 lowest and 5 highest factors
+```
+
+TMM normalisation factors were close to 1 for most samples (median 1.01, interquartile range 0.96–1.06; range 0.56–1.22), and after TMM the sample medians lined up. The four lowest factors (0.56–0.72) belonged to the three samples of donor 4404 (all regions, pH 6.64) and one sample of donor 3452 (pH 6.65). Because a low factor occurs in all regions of the same donor, it reflects the RNA composition of that donor's tissue rather than a technical error in one sample. These samples are investigated further in section 14.
+
+## 12. Log transformation
+
+Counts are assymetric: most genes have low counts and a few have very high counts. log2-CPM (prior count 2, to avoid log(0)) makes the distribution more symmetric and puts differences on a fold-change scale: a difference of 1 means a two-fold difference.
+
+```{r log, fig.width=8, fig.height=3.5}
+logcpm <- cpm(dge, log = TRUE, prior.count = 2)
+dim(logcpm)                      # expected 18316 x 278
+
+p_log <- bind_rows(
+  tibble(value = cpm(dge)[, 1], scale = "CPM (sample 1)"),
+  tibble(value = logcpm[, 1],   scale = "log2 CPM (sample 1)")
+) |>
+  mutate(scale = factor(scale, levels = c("CPM (sample 1)", "log2 CPM (sample 1)"))) |>
+  ggplot(aes(value)) +
+  geom_histogram(bins = 50, fill = "grey40", colour = "white") +
+  facet_wrap(~ scale, scales = "free") +
+  labs(x = NULL, y = "Number of genes")
+p_log
+```
+
+Before the transformation, almost all CPM values are squeezed against zero; after the log2 transformation, the distribution is much more symmetric. The resulting log2-CPM matrix (18,316 genes × 278 samples) is used for PCA and the heatmap.
+
+## 13. PCA
+
+PCA summarises the variation in thousands of genes in a few principal components (PCs), so that we can see which samples are similar and which variables drive the variation. PCA is done on log-CPM **without** scaling, so that highly variable genes (which carry most of the signal) weigh more.
+
+```{r pca}
+pca <- prcomp(t(logcpm))
+var_expl <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+var_expl[1:5]
+
+pc <- bind_cols(meta, as_tibble(pca$x[, 1:5])) |>
+  mutate(log_libsize = log10(libsize[description]))
+
+p_scree <- tibble(PC = factor(1:10), var = var_expl[1:10]) |>
+  ggplot(aes(PC, var)) +
+  geom_col(fill = "grey40") +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(x = "Principal component", y = "% variance explained")
+p_scree
+```
+
+The first five PCs explain 39.8%, 12.1%, 6.4%, 5.2% and 3.2% of the variance. PC1 is clearly dominant.
+
+```{r pca-plots, fig.width=10, fig.height=7}
+pc_base <- function(colour_var) {
+  ggplot(pc, aes(PC1, PC2, colour = .data[[colour_var]])) +
+    geom_point(alpha = 0.7) +
+    labs(x = paste0("PC1 (", var_expl[1], "%)"),
+         y = paste0("PC2 (", var_expl[2], "%)"), colour = colour_var)
+}
+
+p_region <- pc_base("brain_region") + scale_colour_manual(values = col_region)
+p_diag   <- pc_base("diagnosis")    + scale_colour_manual(values = col_diag)
+p_sexpc  <- pc_base("sex")          + scale_colour_manual(values = col_sex)
+p_pmi    <- pc_base("PMI")          + scale_colour_viridis_c()
+p_ph     <- pc_base("brain_pH")     + scale_colour_viridis_c()
+p_libpc  <- pc_base("log_libsize")  + scale_colour_viridis_c()
+
+fig_pca_cat  <- plot_grid(p_region, p_diag, p_sexpc, ncol = 2, labels = "AUTO")
+fig_pca_cont <- plot_grid(p_pmi, p_ph, p_libpc, ncol = 2, labels = "AUTO")
+fig_pca_cat
+fig_pca_cont
+```
+
+**Reading these plots.** Each point is one sample. Samples that lie close together have a similar expression profile. If the colours form separate groups, that variable explains part of the variation.
+
+**Which variables are associated with the PCs?** Continuous covariates: Pearson correlation. Categorical variables: R² of a linear regression of the PC score on that variable. The sign of a PC is arbitrary, so look at the size of r.
+
+```{r pca-cor}
+round(cor(as.data.frame(pc[, paste0("PC", 1:5)]),
+          as.data.frame(pc[, c("age", "PMI", "brain_pH", "log_libsize")])), 2)
+
+r2_cat <- sapply(c("brain_region", "diagnosis", "sex"), function(v)
+  sapply(paste0("PC", 1:5), function(p) summary(lm(pc[[p]] ~ pc[[v]]))$r.squared))
+round(r2_cat, 2)
+```
+
+PC1 separated the nAcc from the two cortical regions (AnCg and DLPFC), which largely overlapped: brain region explained 91% of the variance of PC1 (R² = 0.91). Diagnosis explained at most 8% of the variance of any of the first five PCs (R² ≤ 0.08), and the diagnostic groups did not form separate clusters. After region, the strongest associations were with tissue-quality variables: brain pH with PC2 (|r| = 0.36), PMI with PC4 (|r| = 0.42) and, more weakly, age with PC2 (|r| = 0.25). Library size was only weakly correlated with any PC (|r| ≤ 0.15), indicating that normalisation removed differences in sequencing depth.
+
+This means that (I) later analyses should be done per region or correct for region, and (II) brain pH and PMI should be included as covariates.
+
+## 14. Outliers
+
+We do not remove samples based only on a low TMM factor or their position in the PCA. We first investigate why a sample deviates. A sample is flagged as a potential outlier if it lies more than 3 standard deviations from the mean of its own region on PC1 or PC2 (within a region, because the regions themselves differ strongly).
+
+```{r outliers}
+# (a) Where are the samples with the lowest TMM factors in the PCA?
+low_tmm <- names(sort(nf))[1:4]
+pc |>
+  filter(description %in% low_tmm) |>
+  select(description, donor_id, brain_region, diagnosis, brain_pH, PC1, PC2)
+
+p_lowtmm <- pc |>
+  mutate(low_tmm = description %in% low_tmm) |>
+  ggplot(aes(PC1, PC2, colour = low_tmm)) +
+  geom_point(alpha = 0.7) +
+  scale_colour_manual(values = c(`FALSE` = "grey70", `TRUE` = "#B2182B")) +
+  labs(colour = "4 lowest TMM factors")
+p_lowtmm
+
+# (b) z-score rule: samples far from their own region on PC1 or PC2
+pc |>
+  group_by(brain_region) |>
+  mutate(z_PC1 = as.numeric(scale(PC1)), z_PC2 = as.numeric(scale(PC2))) |>
+  ungroup() |>
+  filter(abs(z_PC1) > 3 | abs(z_PC2) > 3) |>
+  select(description, donor_id, brain_region, diagnosis, PMI, brain_pH, z_PC1, z_PC2)
+
+median(donors$brain_pH)          # for comparison
+```
+
+**Interpretation:** do the deviating samples come from the same donor(s), in several regions, and do these donors have a low pH? Then the deviation reflects donor-level tissue quality, not a technical error. These samples are kept, and later analyses adjust for pH.
+
+Seven samples lay more than 3 SD from their region on PC1 or PC2. Five of them came from only two donors, in several regions: donor 4404 (AnCg, DLPFC and nAcc) and donor 3452 (AnCg and DLPFC). These are also the donors with the four lowest TMM factors, and both had a low brain pH (6.64 and 6.65, compared with a median of 6.90). The other two outliers came from donor 4242 (AnCg, pH 6.74) and donor 3772 (nAcc, pH 6.96). Because the deviation is shared by several regions of the same donor and is associated with low pH, it reflects donor-level tissue quality rather than a technical error in single samples. All samples were therefore kept, and brain pH is included as a covariate in later analyses.
+
+## 15. Heatmap (standardisation for visualisation only)
+
+The heatmap shows the expression of the 500 most variable genes in all samples. ComplexHeatmap does not scale the data itself, so each gene is standardised beforehand (z-score: mean 0, SD 1 per gene). This is only for visualisation, so that genes with high and low expression get the same colour scale. The order of the samples comes from the clustering and is not split by region in advance: a QC heatmap should show whether samples cluster by biology on their own.
+
+```{r heatmap, fig.height=7}
+top   <- order(apply(logcpm, 1, var), decreasing = TRUE)[1:500]
+mat_z <- t(scale(t(logcpm[top, ])))
+
+col_fun <- colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B"))
+ha <- HeatmapAnnotation(
+  Region    = meta$brain_region,
+  Diagnosis = meta$diagnosis,
+  Sex       = meta$sex,
+  col = list(Region = col_region, Diagnosis = col_diag, Sex = col_sex))
+
+ht <- Heatmap(mat_z, name = "z-score", col = col_fun,
+              top_annotation = ha,
+              show_row_names = FALSE, show_column_names = FALSE,
+              show_row_dend = FALSE,
+              clustering_distance_columns = "pearson",
+              clustering_distance_rows    = "pearson",
+              clustering_method_columns   = "ward.D2",
+              row_title = "500 most variable genes", column_title = "Samples")
+draw(ht)
+
+# Check: do the two main clusters coincide with the brain regions?
+hc <- hclust(as.dist(1 - cor(mat_z)), method = "ward.D2")
+table(cluster = cutree(hc, k = 2), region = meta$brain_region)
+```
+
+Distance: 1 − Pearson correlation (samples with a similar expression pattern are close, regardless of their overall level). Linkage for the samples: Ward.D2 (forms compact clusters).
+
+**Reading this plot.** Red means higher and blue lower expression than the average of that gene. The coloured bars on top show region, diagnosis and sex of each sample.
+
+The samples split into two main clusters that coincided perfectly with brain region: one cluster contained all 90 nAcc samples, the other all 95 AnCg and 93 DLPFC samples. Within these clusters, diagnoses were mixed. This confirms the PCA: brain region is the dominant source of variation, the cortical regions are similar to each other, and no sample clustered with the wrong region, which again argues against swapped samples.
+
+## 16. Conclusion of Part 1
+
+- The data were complete except for brain pH of one donor (4463), who was removed: the final dataset contains **278 samples from 95 donors**.
+- No mislabelled samples were found (sex and diagnosis labels match the data).
+- After filtering, TMM normalisation and log2 transformation, **18,316 genes** remain, which contain 99.7% of all reads.
+- **Brain region** is by far the largest source of variation; diagnosis explains little of the overall variation.
+- **Brain pH** differs between diagnoses and is associated with expression (PC2): it is a potential confounder and must be included as a covariate.
+- Deviating samples reflect low tissue quality of specific donors and were kept.
+- Each donor contributes up to three samples: later analyses must account for donor (one region at a time, or donor-grouped data splits).
+
+## 17. Saving figures and data
+
+All figures as PNG (for the presentation) and the preprocessed data for the next parts.
+
+```{r save-figs}
+dir.create("figures_part1", showWarnings = FALSE)
+figs <- list(metadata_hist = p_hist, metadata_by_diagnosis = p_box, library_size = p_lib,
+             sex_check = p_sex, tmm_boxplots = p_tmm, log_transformation = p_log,
+             scree = p_scree, pca_categorical = fig_pca_cat, pca_continuous = fig_pca_cont,
+             low_tmm_in_pca = p_lowtmm)
+sizes <- list(pca_categorical = c(10, 7), pca_continuous = c(10, 7),
+              metadata_hist = c(9, 3.5), metadata_by_diagnosis = c(9, 4), log_transformation = c(8, 3.5))
+for (n in names(figs)) {
+  wh <- if (!is.null(sizes[[n]])) sizes[[n]] else c(7, 5)
+  ggsave(file.path("figures_part1", paste0(n, ".png")), figs[[n]],
+         width = wh[1], height = wh[2], dpi = 300)
+}
+png("figures_part1/heatmap_top500.png", width = 10, height = 7, units = "in", res = 300)
+draw(ht)
+invisible(dev.off())
+list.files("figures_part1")
+```
+
+```{r save}
+saveRDS(list(meta = meta, dge = dge, logcpm = logcpm, libsize = libsize),
+        "preprocessed.rds")
+```
+
+```{r session}
+sessionInfo()   # R and package versions used (for reproducibility)
+```
