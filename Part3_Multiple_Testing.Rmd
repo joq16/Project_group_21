@@ -1,0 +1,450 @@
+# Part 3: Multiple testing study (nucleus accumbens)
+
+This analysis follows: 
+- Explanatory statistics
+- The multiple testing problem
+- Differential expression analysis with limma 
+- Visualisation of the results 
+
+## 1. Research question and explanatory statistics
+
+**Research question:** does gene expression in the nucleus accumbens (nAcc) differ between donors with a psychiatric disorder (major depression, bipolar disorder, schizophrenia) and controls?
+
+This is **explanatory (inferential) statistics**: we test whether an explanatory variable is associated with an outcome.
+
+- **Dependent variable (outcome):** the expression of one gene (log2-CPM).
+- **Independent variable of interest:** diagnosis (factor with 4 levels, control = reference).
+- **Additional explanatory variables (covariates):** sex, age, post-mortem interval (PMI) and brain pH (see 1.2).
+
+The model is **multivariable**: more than two variables enter one model. This is different from **multiple testing**: we fit this model separately for each of thousands of genes and must correct for that (section 3).
+
+**One region, one sample per donor.** Each donor contributes up to three samples. The sample size N is the number of donors, not the number of samples. 
+Within the nAcc, each donor has at most one sample, so observations are independent, an assumption of the linear model, and we avoid pseudoreplication.
+
+**Exploratory nature.** The hypothesis was formulated after exploring the data (Parts 1–2). 
+Following the handbook, the results are exploratory and findings should be confirmed in an independent dataset.
+
+### 1.1 Sample selection
+
+```{r nacc-subset}
+n_nacc_all <- sum(meta$brain_region == "nAcc")
+
+meta_nacc <- meta |>
+  filter(brain_region == "nAcc") |>
+  drop_na(diagnosis, sex, age, PMI, brain_pH) |>
+  mutate(diagnosis = factor(diagnosis, levels = names(col_diag)),   # control = reference
+         sex       = factor(sex, levels = c("M", "F")))             # male = reference
+
+n_excl_nacc <- n_nacc_all - nrow(meta_nacc)
+
+stopifnot(!anyDuplicated(meta_nacc$donor_id))   # one sample per donor
+table(meta_nacc$diagnosis)
+
+mat_nacc <- mat[, meta_nacc$description]
+stopifnot(identical(colnames(mat_nacc), meta_nacc$description))   # counts and metadata aligned
+```
+
+Of the `r n_nacc_all` nAcc samples, `r n_excl_nacc` was excluded because of missing covariates (brain pH). The analysis includes `r nrow(meta_nacc)` donors. 
+A linear model requires complete observations; we exclude this sample explicitly instead of letting R drop it silently.
+
+96 donors but 91 nAcc-samples; drop_na excluded donor 4463, with a total of 5 donors who had no nAcc-sample 
+
+### 1.2 Descriptive statistics and confounders
+
+Before the explanatory analysis, we compare the groups descriptively. 
+A variable associated with both diagnosis and gene expression is a potential confounder.
+
+```{r nacc-descriptives}
+meta_nacc |>
+  group_by(diagnosis) |>
+  summarise(n          = n(),
+            `M/F`      = sprintf("%d/%d", sum(sex == "M"), sum(sex == "F")),
+            `% female` = sprintf("%.0f%%", 100 * mean(sex == "F")),
+            age        = sprintf("%.1f (%.1f)", mean(age), sd(age)),
+            PMI        = sprintf("%.1f (%.1f)", mean(PMI), sd(PMI)),
+            pH         = sprintf("%.2f (%.2f)", mean(brain_pH), sd(brain_pH)))
+
+# Do the covariates differ between diagnosis groups?
+p_cov <- sapply(c(age = "age", PMI = "PMI", brain_pH = "brain_pH"),
+                function(v) kruskal.test(meta_nacc[[v]] ~ meta_nacc$diagnosis)$p.value)
+p_sex <- fisher.test(table(meta_nacc$diagnosis, meta_nacc$sex))$p.value
+round(c(p_cov, sex = p_sex), 5)
+```
+
+Values are mean (SD). Continuous covariates are compared with a Kruskal–Wallis test (no normality assumed), sex with Fisher's exact test (suitable for small counts).
+
+The four diagnostic groups were similar in size (22–24 donors), age (Kruskal–Wallis p = 0.31), PMI (p = 0.11) and sex distribution (Fisher's exact test p = 0.16), although the sample was predominantly male (71 men, 19 women). 
+Brain pH differed strongly between groups (p = 1.3 × 10⁻⁵): it was lower in bipolar disorder (6.81) and schizophrenia (6.83) and higher in major depression (7.06) than in controls (6.92). 
+Because brain pH is associated with diagnosis and affects gene expression in post-mortem tissue, it is a confounder; all four variables were therefore included as covariates in the model.
+
+## 2. Filtering and normalisation (limma step 1)
+
+**Filtering** Every gene kept is a hypothesis that will be tested. Removing lowly expressed genes therefore reduces the multiple testing burden and increases power. 
+We keep a gene if it has CPM ≥ 1 in at least 10% of the nAcc samples. 
+The criterion does **not** use diagnosis, as required by the assignment; `filterByExpr(group = ...)` was deliberately not used because it uses group sizes.
+
+**Normalisation** TMM normalisation (Robinson & Oshlack, 2010) corrects for differences in sequencing depth and RNA composition between samples. 
+Because we use a subset, the factors are recalculated.
+
+```{r nacc-filter}
+n_min_nacc <- ceiling(0.10 * ncol(mat_nacc))
+
+dge_nacc  <- DGEList(counts = mat_nacc)
+keep_nacc <- rowSums(cpm(dge_nacc) >= 1) >= n_min_nacc
+dge_nacc  <- dge_nacc[keep_nacc, , keep.lib.sizes = FALSE]
+dge_nacc  <- normLibSizes(dge_nacc, method = "TMM")   # = calcNormFactors in edgeR >= 4
+
+n_tested_nacc <- nrow(dge_nacc)
+c(before = nrow(mat_nacc), tested = n_tested_nacc)
+summary(dge_nacc$samples$norm.factors)
+```
+
+Of the `r nrow(mat_nacc)` genes, **`r n_tested_nacc`** are tested (CPM ≥ 1 in at least `r n_min_nacc` of the `r ncol(mat_nacc)` samples). 
+More genes pass than in Part 1 (all regions together), because genes expressed mainly in the nAcc now reach the threshold.
+
+After filtering, 18,661 of the 57,905 genes were retained for testing (CPM ≥ 1 in at least 9 of the 90 nAcc samples). 
+TMM normalisation factors were close to 1 for most samples (median 1.007, interquartile range 0.96–1.05), indicating comparable RNA composition; one sample had a lower factor (0.57) and was corrected rather than removed.
+
+## 3. The multiple testing problem
+
+We test `r n_tested_nacc` genes for three contrasts: **m = `r 3 * n_tested_nacc`** tests.
+
+- **Without correction**, at α = 0.05 we expect about `r round(0.05 * n_tested_nacc)` false positives per contrast, even if no gene truly differs.
+- **Family-wise error rate (FWER):** the probability of at least one false positive is FWER ≤ 1 − (1 − α)^m = 1 − 0.95^`r 3 * n_tested_nacc` ≈ `r signif(1 - 0.95^(3 * n_tested_nacc), 3)`. 
+Without correction, a false positive is practically certain.
+
+**Choice of correction** Bonferroni and Holm control the FWER but are very conservative and lose much power. 
+For an exploratory, transcriptome-wide analysis, in which some false positives are acceptable as long as most hits are real, we control the **false discovery rate (FDR) with Benjamini–Hochberg (BH)**: the expected proportion of false positives among the genes called significant. 
+Bonferroni and Holm are reported for comparison.
+
+Because we compare three disorders, BH is applied **globally** over all m tests together. Correcting each contrast separately and then picking the best one would reintroduce the multiple testing problem.
+
+## 4. Differential expression analysis with limma
+
+### 4.1 From t-test to linear model
+
+For one gene and two groups, the natural test is the t-test. For four groups, a one-way ANOVA (F-test) is used. An ANOVA is a special case of a linear model with a categorical predictor, and the same model extends naturally with covariates: `expression ~ diagnosis + sex + age + PMI + pH`. limma fits this model for every gene. 
+Section 4.5 illustrates this for one gene and checks the model assumptions.
+
+### 4.2 Design matrix and contrasts (limma step 2)
+
+We use a design matrix **without intercept**: one coefficient per diagnosis group plus the covariates. The contrasts of interest are then defined with `makeContrasts()`, as described in the handbook:
+
+- H0 (MDD): β~MDD~ − β~Control~ = 0
+- H0 (BD): β~BD~ − β~Control~ = 0
+- H0 (SCZ): β~SCZ~ − β~Control~ = 0
+- **F-test, any disorder:** H0: β~MDD~ = β~BD~ = β~SCZ~ = β~Control~. H1: at least one disorder differs from controls.
+
+A positive log2 fold change means higher expression in the disorder than in controls, adjusted for the covariates.
+
+```{r nacc-design}
+design_nacc <- model.matrix(~ 0 + diagnosis + sex + age + PMI + brain_pH, data = meta_nacc)
+
+stopifnot(identical(colnames(design_nacc)[1:4],
+                    paste0("diagnosis", levels(meta_nacc$diagnosis))))
+colnames(design_nacc)[1:4] <- c("Control", "MDD", "BD", "SCZ")
+colnames(design_nacc)
+head(design_nacc)
+
+stopifnot(qr(design_nacc)$rank == ncol(design_nacc))   # all coefficients estimable
+stopifnot(nrow(design_nacc) == ncol(dge_nacc))
+
+cm_nacc <- makeContrasts(MDD_vs_Control = MDD - Control,
+                         BD_vs_Control  = BD  - Control,
+                         SCZ_vs_Control = SCZ - Control,
+                         levels = design_nacc)
+cm_nacc
+
+contr_lab <- c(MDD_vs_Control = "Major Depression vs Control",
+               BD_vs_Control  = "Bipolar Disorder vs Control",
+               SCZ_vs_Control = "Schizophrenia vs Control")
+```
+For each gene, a linear model without intercept was fitted with one coefficient per diagnostic group and sex, age, PMI and brain pH as covariates. Three contrasts were defined with makeContrasts() (MDD − control, BD − control, SCZ − control), so that each disorder is compared with controls at equal values of the covariates.
+
+### 4.3 Model fitting and empirical Bayes (limma step 3)
+
+`voom` converts counts to log2-CPM and computes a precision weight for each observation from the mean–variance trend.
+`lmFit` fits the weighted linear model per gene. 
+`eBayes` shrinks each gene's variance estimate towards a common value across all genes; with about 22 donors per group the per-gene variance is uncertain, and this moderation makes the tests more reliable.
+
+```{r nacc-voom, fig.width=10, fig.height=4.5}
+par(mfrow = c(1, 2))
+v_nacc    <- voom(dge_nacc, design_nacc, plot = TRUE)    # mean–variance trend before fitting
+fit_nacc  <- lmFit(v_nacc, design_nacc)
+fit2_nacc <- eBayes(contrasts.fit(fit_nacc, cm_nacc))
+plotSA(fit2_nacc, main = "After eBayes: residual SD vs expression")
+par(mfrow = c(1, 1))
+```
+
+**Reading these plots.** 
+Left: a smoothly decreasing trend without a dip at low counts confirms that filtering was sufficient. 
+Right: after the voom weights, the residual variance should be roughly flat across expression levels, which checks the assumption of homogeneous variance.
+
+### 4.4 Results per gene: moderated statistics, p-values and FDR (limma step 4)
+
+```{r nacc-ftest}
+res_F <- topTable(fit2_nacc, number = Inf, sort.by = "F", adjust.method = "BH") |>
+  rownames_to_column("gene_id")
+
+n_sig_F <- sum(res_F$adj.P.Val < 0.05)
+n_sig_F
+head(res_F, 10)   # columns *_vs_Control = log2 fold change vs control
+```
+
+The moderated F-test (H0: no disorder differs from controls) identified no differentially expressed genes in the nAcc at FDR < 0.05 (smallest FDR = 0.82). 
+The top-ranked genes showed small log2 fold changes (mostly |log2FC| < 0.9) with inconsistent directions across the three disorders.
+
+```{r nacc-contrasts}
+res_pair <- bind_rows(lapply(names(contr_lab), function(cf) {
+  topTable(fit2_nacc, coef = cf, number = Inf, sort.by = "none", adjust.method = "BH") |>
+    rownames_to_column("gene_id") |>
+    mutate(contrast = contr_lab[[cf]])
+})) |>
+  mutate(contrast     = factor(contrast, levels = contr_lab),
+         p_BH_global  = p.adjust(P.Value, method = "BH"),           # FDR over all m tests
+         p_bonf_glob  = p.adjust(P.Value, method = "bonferroni"),   # FWER
+         p_holm_glob  = p.adjust(P.Value, method = "holm"),         # FWER
+         status = case_when(p_BH_global < 0.05 & logFC > 0 ~ "Higher in disorder",
+                            p_BH_global < 0.05 & logFC < 0 ~ "Lower in disorder",
+                            TRUE ~ "Not significant"))
+
+n_sig_global <- sum(res_pair$p_BH_global < 0.05)
+
+# Comparison of correction methods (handbook 3.2)
+mt_summary_nacc <- res_pair |>
+  group_by(contrast) |>
+  summarise(tested                  = n(),
+            `p < 0.05 unadjusted`   = sum(P.Value < 0.05),
+            `expected under H0`     = round(0.05 * n()),
+            Bonferroni              = sum(p_bonf_glob < 0.05),
+            Holm                    = sum(p_holm_glob < 0.05),
+            `BH per contrast`       = sum(adj.P.Val < 0.05),
+            `BH global`             = sum(p_BH_global < 0.05),
+            higher                  = sum(status == "Higher in disorder"),
+            lower                   = sum(status == "Lower in disorder"),
+            `smallest global FDR`   = signif(min(p_BH_global), 3))
+mt_summary_nacc
+
+# Check with limma itself: global BH over the three contrasts
+summary(decideTests(fit2_nacc, method = "global", adjust.method = "BH", p.value = 0.05))
+
+res_pair |>
+  arrange(P.Value) |>
+  select(contrast, gene_id, logFC, AveExpr, t, P.Value, adj.P.Val, p_BH_global) |>
+  head(10)
+```
+The moderated F-test (H0: no disorder differs from controls) identified no differentially expressed genes in the nAcc at FDR < 0.05 (smallest FDR = 0.82). 
+The top-ranked genes showed small log2 fold changes (mostly |log2FC| < 0.9) with inconsistent directions across the three disorders.
+
+### 4.5 Illustration for one gene and model assumptions
+
+```{r nacc-one-gene, fig.width=8, fig.height=7}
+g    <- res_F$gene_id[1]                    # gene with the smallest F-test p-value
+i    <- match(g, rownames(v_nacc$E))
+df_g <- meta_nacc |>
+  mutate(expr = v_nacc$E[i, ], w = v_nacc$weights[i, ])
+g
+
+# (a) Two groups: t-test (control vs schizophrenia only, no covariates)
+t.test(expr ~ diagnosis,
+       data = droplevels(filter(df_g, diagnosis %in% c("Control", "Schizophrenia"))))
+
+# (b) Four groups: one-way ANOVA = linear model with one factor
+summary(aov(expr ~ diagnosis, data = df_g))
+
+# (c) Multivariable linear model: diagnosis adjusted for covariates
+fit_g  <- lm(expr ~ diagnosis + sex + age + PMI + brain_pH, data = df_g, weights = w)
+fit_g0 <- lm(expr ~             sex + age + PMI + brain_pH, data = df_g, weights = w)
+anova(fit_g0, fit_g)        # F-test for diagnosis, adjusted for covariates
+
+# For comparison: limma (same model, with moderated variance)
+res_F |> filter(gene_id == g) |> select(F, P.Value, adj.P.Val)
+
+# Assumptions: normal residuals, homogeneous variance, no influential points
+par(mfrow = c(2, 2))
+plot(fit_g)
+par(mfrow = c(1, 1))
+```
+
+The ordinary linear model (c) and limma give a similar F-statistic; limma differs only by the empirical Bayes moderation of the variance. 
+Including all groups and the covariates increases power, yet this gene is not significant after correction for all tested genes: a p-value of this size is expected for the best of thousands of genes under the null hypothesis. 
+Diagnostics: residuals vs fitted values should scatter around 0 without a pattern (homogeneous variance), the Q–Q plot should follow the diagonal (normal residuals), and no point should exceed Cook's distance (no influential observations).
+
+To illustrate the step from t-test to linear model, the gene with the smallest F-test p-value (ENSG00000141401) was analysed separately. 
+A t-test between controls and schizophrenia gave p = 0.16, a one-way ANOVA across the four groups p = 0.015, and the linear model adjusted for sex, age, PMI and brain pH   p = 1.2 × 10⁻⁴, nearly identical to limma (F = 7.79, p = 1.2 × 10⁻⁴). 
+Including all groups and the covariates thus increased power, yet after correction for 18,661 tests the gene was not significant (FDR = 0.82). 
+
+Diagnostic plots showed no relevant violation of the model assumptions: residuals were approximately normally distributed, without a pattern against the fitted values and without influential observations, with at most a slight increase in variance at higher fitted values.
+
+### 4.6 Positive and negative control
+
+The handbook recommends positive and negative controls. We use them to check that the analysis works:
+
+- **Positive control:** with the same model, we test the effect of sex. XIST (higher in women) and RPS4Y1/KDM5D (Y chromosome, higher in men) must be strongly significant.
+- **Negative control:** we randomly permute the diagnosis labels. This breaks any true association, so there should be no significant genes.
+
+```{r nacc-controls, fig.width=5, fig.height=3.5}
+# Positive control: sex
+fit_sex      <- eBayes(fit_nacc)
+res_sex_nacc <- topTable(fit_sex, coef = "sexF", number = Inf)
+n_sig_sex    <- sum(res_sex_nacc$adj.P.Val < 0.05)
+n_sig_sex
+res_sex_nacc[unname(sex_genes), c("logFC", "AveExpr", "adj.P.Val")]   # sex_genes from Part 1, section 9
+
+# Negative control: permuted diagnosis
+set.seed(2026)
+meta_perm   <- meta_nacc |> mutate(diagnosis = sample(diagnosis))
+design_perm <- model.matrix(~ 0 + diagnosis + sex + age + PMI + brain_pH, data = meta_perm)
+colnames(design_perm)[1:4] <- c("Control", "MDD", "BD", "SCZ")
+v_perm      <- voom(dge_nacc, design_perm)
+fit_perm    <- eBayes(contrasts.fit(lmFit(v_perm, design_perm), cm_nacc))
+res_perm    <- topTable(fit_perm, number = Inf)                 # F-test
+n_sig_perm  <- sum(res_perm$adj.P.Val < 0.05)
+n_sig_perm
+
+ggplot(res_perm, aes(P.Value)) +
+  geom_histogram(breaks = seq(0, 1, 0.05), fill = "grey40", colour = "white") +
+  geom_hline(yintercept = n_tested_nacc / 20, linetype = "dashed") +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(title = "Negative control (permuted labels)",
+       x = "Unadjusted p-value (F-test)", y = "Number of genes")
+```
+Under permuted labels, the null hypothesis is true by construction. A strongly non-uniform p-value distribution here indicates strong correlation between genes (e.g. through cell-type composition or RNA quality): all genes share the same random grouping, so the whole distribution shifts together. 
+Deviations in the number of small p-values must therefore be interpreted with caution in this dataset.
+
+Positive control:
+Testing the effect of sex with the same model detected 38 genes at FDR < 0.05, including the expected sex-linked genes with the correct direction:                       XIST (log2FC = +10.4, FDR = 1.7 × 10⁻⁵⁷), RPS4Y1 (−9.9, FDR = 1.7 × 10⁻⁴⁵) and KDM5D (−9.7, FDR = 5.7 × 10⁻⁵³). 
+This confirms that counts and metadata are correctly linked and that the pipeline detects true expression differences, although only very large effects are shown to be detectable.
+
+Negative control:
+After random permutation of the diagnosis labels, no gene was significant, as expected under H0. However, the p-value distribution was strongly non-uniform, with far fewer small p-values than expected, indicating strong correlation between genes, for example through cell-type composition or RNA quality. 
+Deviations in the number of small p-values should therefore be interpreted with caution in this dataset.
+
+## 5. Visualisation of the results (limma step 5)
+
+### 5.1 Distribution of p-values
+
+```{r nacc-phist, fig.width=11, fig.height=3.5}
+p_dat <- bind_rows(
+  tibble(test = "F-test (any disorder)", P.Value = res_F$P.Value),
+  res_pair |> transmute(test = as.character(contrast), P.Value)
+) |>
+  mutate(test = factor(test, levels = c("F-test (any disorder)", contr_lab)))
+
+fig_nacc_p <- ggplot(p_dat, aes(P.Value)) +
+  geom_histogram(breaks = seq(0, 1, 0.05), fill = "grey40", colour = "white") +
+  geom_hline(yintercept = n_tested_nacc / 20, linetype = "dashed") +   # expected per bin under H0
+  facet_wrap(~ test, nrow = 1) +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(x = "Unadjusted p-value", y = "Number of genes")
+fig_nacc_p
+```
+
+Under the null hypothesis, p-values are uniformly distributed around the dashed line. True differential expression produces a narrow peak near p ≈ 0 on an otherwise flat background. A gradual slope, a deficit or a hump points to unmodelled variation rather than true differences.
+
+The distributions of unadjusted p-values did not show the pattern expected for true differential expression, i.e. a narrow peak near p = 0 on an otherwise uniform background. 
+For major depression and schizophrenia, the distribution decreased gradually over the whole range; for bipolar disorder, small p-values were depleted; and the F-test showed a hump around p ≈ 0.2. 
+Together with the strongly non-uniform distribution under permuted labels, this points to strong gene–gene correlation caused by unmodelled factors (e.g. cell-type composition or RNA quality) rather than to true expression differences.
+
+### 5.2 Volcano plots and MD plots
+
+```{r nacc-volcano-md, fig.width=11, fig.height=7.5}
+col_status <- c(`Higher in disorder` = "#B2182B",
+                `Lower in disorder`  = "#2166AC",
+                `Not significant`    = "grey60")
+
+fig_nacc_volcano <- ggplot(res_pair, aes(logFC, -log10(P.Value), colour = status)) +
+  geom_point(alpha = 0.5, size = 0.7) +
+  geom_vline(xintercept = 0, linetype = "dotted") +
+  scale_colour_manual(values = col_status) +
+  facet_wrap(~ contrast, nrow = 1) +
+  labs(x = "log2 fold change (disorder vs control)",
+       y = "-log10(unadjusted p-value)", colour = NULL) +
+  theme(legend.position = "top")
+
+if (n_sig_global > 0) {   # p-value corresponding to global FDR = 0.05
+  fig_nacc_volcano <- fig_nacc_volcano +
+    geom_hline(yintercept = -log10(max(res_pair$P.Value[res_pair$p_BH_global < 0.05])),
+               linetype = "dashed")
+}
+
+fig_nacc_md <- ggplot(res_pair, aes(AveExpr, logFC, colour = status)) +
+  geom_point(alpha = 0.4, size = 0.6) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(aes(group = 1), method = "loess", formula = y ~ x,
+              se = FALSE, colour = "black", linewidth = 0.5) +
+  scale_colour_manual(values = col_status) +
+  facet_wrap(~ contrast, nrow = 1) +
+  labs(x = "Mean expression A (log2 CPM)", y = "log2 fold change M") +
+  theme(legend.position = "none")
+
+fig_nacc_dea <- plot_grid(fig_nacc_volcano, fig_nacc_md, ncol = 1, labels = "AUTO",
+                          rel_heights = c(1.1, 1))
+fig_nacc_dea
+```
+
+**(A) Volcano plots** show effect size (log2 fold change) against strength of evidence, so that large and statistically robust changes are not confused. 
+The y-axis shows the unadjusted p-value; colour shows significance after global BH correction. 
+BH is a monotone transformation of the p-values, so the ranking does not change, whereas with adjusted p-values on the y-axis all points would collapse into a flat band in a null result.
+
+**(B) MD plots** show log2 fold change (M) against mean expression (A). A flat loess trend around 0 indicates that normalisation left no expression-dependent bias; a trend away from 0 at low expression indicates such a bias. The larger spread at low expression reflects the higher measurement uncertainty of genes with few reads.
+
+In the volcano plots, no gene reached a global FDR < 0.05; log2 fold changes were mostly small (|log2FC| < 1), and genes with large fold changes had weak evidence. 
+The MD plots, showed an expression-dependent trend: for lowly expressed genes, log2 fold changes were systematically positive (up to +0.5 to +0.7) in all three contrasts. 
+Because the three contrasts share the same control group as reference, this points to a technical difference between control samples and the other groups that TMM normalisation did not fully remove.
+
+## 6. Functional analysis
+
+Functional analysis was not performed:
+
+- **Over-representation analysis (ORA)** tests whether a functional category is over-represented among the significant genes. 
+Without significant genes, ORA is not possible.
+
+- **Gene set enrichment analysis (GSEA)** uses the full ranked gene list and could in principle detect sub-threshold signals. 
+It was not performed because (i) the MD plots show an expression-dependent bias in the log2 fold changes, which would bias the gene ranking, and (ii) the negative control and p-value distributions indicate strong gene–gene correlation, which GSEA with gene-label permutation does not account for, leading to too many false-positive gene sets. 
+A functional analysis would only be meaningful after correcting for latent factors, e.g. with surrogate variable analysis.
+
+Survival analysis does not apply: the dataset contains no time-to-event data.
+
+## 7. Interpretation
+
+We tested `r n_tested_nacc` genes in the nucleus accumbens of `r nrow(meta_nacc)` donors (`r paste(names(table(meta_nacc$diagnosis)), table(meta_nacc$diagnosis), sep = ": n = ", collapse = "; ")`). 
+For each gene, a multivariable linear model (limma-voom) was fitted with diagnosis, sex, age, PMI and brain pH.
+
+- **F-test (any disorder vs control):** `r n_sig_F` genes at FDR < 0.05 (smallest FDR = `r signif(min(res_F$adj.P.Val), 2)`).
+
+- **Pairwise contrasts (global BH over `r 3 * n_tested_nacc` tests):** `r n_sig_global` significant gene–contrast combinations (smallest global FDR = `r signif(min(res_pair$p_BH_global), 2)`).
+
+- **Positive control:** the effect of sex yielded `r n_sig_sex` significant genes, including the expected sex-linked genes, so the model can detect true expression differences.
+
+- **Negative control:** with permuted labels, `r n_sig_perm` genes were significant, as expected under H0.
+
+At an FDR of 5%, we found **no evidence** for differential gene expression between a psychiatric disorder and controls in the nAcc; we cannot reject the null hypothesis for any gene. This does **not** mean that there are no differences: with about 22 donors per group the study has limited power for small effects, and changes in specific cell types (e.g. medium spiny neurons) may be diluted in bulk tissue. 
+The positive control shows that the null result is not a technical failure, although only large effects were detected.
+
+The excess of small unadjusted p-values for major depression and schizophrenia is not reliable evidence of an effect: the p-value distributions do not show the typical pattern of true differential expression, the negative control is strongly non-uniform, and the MD plots show an expression-dependent bias. Together, these point to unmodelled variation, which could be addressed with surrogate variable analysis or RUV.
+
+**Limitations.**
+
+- Observational, retrospective post-mortem study: differences are associations, not causal effects. Medication, substance use and cause of death could not be corrected for.
+- Brain pH is associated with diagnosis. Adjusting for pH estimates the effect at equal pH, but may also remove part of a true disease effect if pH is partly a consequence of the disorder or its treatment.
+- Predominantly male sample.
+- The model assumes equal residual variance in the four groups.
+- The analysis is exploratory: findings must be confirmed in an independent dataset.
+
+## 24. Saving results
+
+```{r nacc-save}
+dir.create("statistical_results", showWarnings = FALSE)
+
+write_csv(res_F,           "statistical_results/nAcc_Ftest.csv")
+write_csv(res_pair,        "statistical_results/nAcc_contrasts_vs_control.csv")
+write_csv(mt_summary_nacc, "statistical_results/nAcc_multiple_testing_summary.csv")
+
+ggsave("statistical_results/nAcc_pvalue_histograms.pdf", fig_nacc_p,   width = 11, height = 3.5)
+ggsave("statistical_results/nAcc_volcano_MD.pdf",        fig_nacc_dea, width = 11, height = 7.5)
+
+saveRDS(list(meta = meta_nacc, design = design_nacc, contrasts = cm_nacc,
+             fit = fit2_nacc, res_F = res_F, res_pair = res_pair),
+        "statistical_results/nAcc_DEA.rds")
+```
