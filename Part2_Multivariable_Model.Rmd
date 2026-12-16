@@ -1,0 +1,202 @@
+---
+title: "Part 2: Multivariable test (EGR1 ~ PMI in the nucleus accumbens)"
+output: html_document
+---
+
+## Part 2: Multivariable test (one gene, one brain region)
+
+**Research question.** Is post-mortem interval (PMI) associated with EGR1 expression in the nucleus
+accumbens (nAcc), independently of age, sex, brain pH and psychiatric diagnosis?
+
+- H0: the PMI coefficient is 0 after adjusting for age, sex, brain pH and diagnosis.
+- H1: the PMI coefficient is not 0 after adjusting for these variables.
+
+```{r p2-load, message=FALSE, warning=FALSE}
+if (!exists("meta") || !exists("dge_raw")) {
+  library(tidyverse); library(edgeR); library(cowplot)
+  select <- dplyr::select; filter <- dplyr::filter; slice <- dplyr::slice
+  theme_set(theme_classic())
+  p1 <- readRDS("preprocessed.rds")              # saved at the end of Part 1
+  meta    <- p1$meta
+  logcpm  <- p1$logcpm
+  dge_raw <- DGEList(counts = p1$dge$counts)     # raw counts of the genes kept by the Part 1 filter
+  min_cpm <- 1
+  col_diag <- c(Control = "#999999", `Major Depression` = "#E78AC3",
+                `Bipolar Disorder` = "#A6D854", Schizophrenia = "#FFD92F")
+}
+```
+
+```{r p2-setup, message=FALSE, warning=FALSE}
+library(broom)
+regio <- "nAcc"               
+gene  <- "ENSG00000120738"         # EGR1
+```
+
+### 1. Analysis set
+
+Only one brain region was analysed, with each donor contributing at most one sample. This avoids within-donor pseudoreplication, and independence between donors was assumed. Genes are re-filtered and re-normalised within the region with the Part 1 rule. Donor 4463 (no brain pH) was already removed in Part 1.
+
+```{r p2-subset}
+meta_a <- meta |> filter(brain_region == regio)
+stopifnot(!anyDuplicated(meta_a$donor_id))
+
+dge_a  <- dge_raw[, meta_a$description]
+keep_a <- rowSums(cpm(dge_a) >= min_cpm) >= ceiling(0.10 * ncol(dge_a))
+dge_a  <- dge_a[keep_a, , keep.lib.sizes = FALSE]
+dge_a  <- calcNormFactors(dge_a, method = "TMM")
+lc_a   <- cpm(dge_a, log = TRUE, prior.count = 2)
+stopifnot(all(colnames(lc_a) == meta_a$description))
+stopifnot(gene %in% rownames(lc_a))   # EGR1 must pass the expression filter
+```
+
+In `r regio` we kept `r nrow(lc_a)` genes in `r ncol(lc_a)` donors.
+
+### 2. Testability
+
+```{r p2-checks}
+table(meta_a$diagnosis)
+table(meta_a$sex)
+colSums(is.na(meta_a[, c("age", "PMI", "brain_pH")]))     # all 0 after Part 1
+summary(meta_a$PMI)                       # unit: hours
+summary(meta_a$brain_pH)                  # narrow range: original inclusion criterion pH >= 6.5
+cor(meta_a[, c("age", "PMI", "brain_pH")], use = "pairwise.complete.obs")
+meta_a |> group_by(diagnosis) |>
+  summarise(n = n(), PMI_median = median(PMI), pH_median = median(brain_pH))
+```
+
+### 3. The gene
+
+```{r p2-gene}
+gene_label <- "EGR1"
+c(gene = gene, symbol = gene_label,
+  mean_log2cpm = round(mean(lc_a[gene, ]), 2), var = round(var(lc_a[gene, ]), 2))
+```
+
+### 4. Models
+
+Diagnosis is included as a covariate: it is the main biological grouping, it can influence expression,
+
+```{r p2-models}
+stopifnot(!anyNA(meta_a[, c("age", "PMI", "brain_pH", "sex", "diagnosis")]))    
+
+d <- meta_a |>
+  mutate(expr = lc_a[gene, ],
+         z_PMI = as.numeric(scale(PMI)), z_age = as.numeric(scale(age)),
+         z_pH  = as.numeric(scale(brain_pH)))
+c(donors_in_model = nrow(d), n_distinct_donors = n_distinct(d$donor_id))
+
+fit0   <- lm(expr ~ PMI, data = d)                                      # crude
+fit1   <- lm(expr ~ PMI + age + sex + brain_pH + diagnosis, data = d)    # adjusted (main model)
+fit_no <- lm(expr ~ age + sex + brain_pH + diagnosis, data = d)          # adjusted, without PMI
+
+tab_pmi <- bind_rows(tidy(fit0, conf.int = TRUE) |> mutate(model = "Crude"),
+                     tidy(fit1, conf.int = TRUE) |> mutate(model = "Adjusted")) |>
+  filter(term == "PMI") |>
+  transmute(model,
+            beta_per_hour = estimate, conf.low, conf.high, p.value,
+            fold_change_per_10h = 2^(10 * estimate),
+            fc_low = 2^(10 * conf.low), fc_high = 2^(10 * conf.high))
+tab_pmi
+
+anova(fit_no, fit1)                                   # F-test for PMI (equals t-test of the coefficient)
+summary(fit1)$adj.r.squared
+summary(fit1)$r.squared - summary(fit_no)$r.squared   # extra variance explained by PMI
+```
+
+Table for the report (Table 1):
+
+```{r p2-table}
+knitr::kable(tab_pmi, digits = 3,
+             col.names = c("Model", "Beta (log2 CPM/h)", "CI low", "CI high", "p-value",
+                           "FC per 10 h", "FC low", "FC high"))
+```
+
+### 5. Assumptions
+
+```{r p2-assumptions, fig.width=8, fig.height=7}
+par(mfrow = c(2, 2)); plot(fit1); par(mfrow = c(1, 1))
+shapiro.test(resid(fit1))      # normality of residuals (together with the Q-Q plot)
+lmtest::bptest(fit1)           # equal variance
+car::vif(fit1)                 # collinearity (GVIF; values of ~5 or more are a concern)
+
+infl <- which(cooks.distance(fit1) > 4 / nrow(d))
+d |> slice(infl) |> select(description, donor_id, diagnosis, PMI)
+# Are the donors flagged as quality outliers in Part 1 (4404, 3452) among them?
+intersect(as.character(d$donor_id[infl]), c("4404", "3452"))
+```
+
+### 6. Sensitivity analyses
+
+```{r p2-sensitivity}
+# (a) without influential donors
+if (length(infl) > 0) {
+  tidy(lm(expr ~ PMI + age + sex + brain_pH + diagnosis, data = d[-infl, ]), conf.int = TRUE) |>
+    filter(term == "PMI")
+}
+
+# (b) same model for the same gene in the other region (consistency check;
+#     uses the Part 1 normalisation over all samples)
+other <- setdiff(c("AnCg", "nAcc"), regio)
+m_o <- meta |> filter(brain_region == other, !is.na(brain_pH))
+nrow(m_o)                                              # number of donors in the other region
+if (gene %in% rownames(logcpm)) {
+  m_o$expr <- logcpm[gene, m_o$description]
+  tidy(lm(expr ~ PMI + age + sex + brain_pH + diagnosis, data = m_o), conf.int = TRUE) |>
+    filter(term == "PMI")
+}
+```
+
+### 7. Figure 2 (English labels, Part 1 colours)
+
+```{r p2-plots, fig.width=10, fig.height=4}
+# (A) PMI effect after adjustment: added-variable plot
+e_y <- resid(lm(expr ~ age + sex + brain_pH + diagnosis, data = d))
+e_x <- resid(lm(PMI  ~ age + sex + brain_pH + diagnosis, data = d))
+pA <- ggplot(data.frame(e_x, e_y, diagnosis = d$diagnosis), aes(e_x, e_y)) +
+  geom_point(aes(colour = diagnosis), alpha = 0.7) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = "black", linewidth = 0.8) +
+  scale_colour_manual(values = col_diag) +
+  labs(x = "PMI (hours, adjusted)",
+       y = paste0(gene_label, " (log2 CPM, adjusted)"),
+       colour = "Diagnosis")
+
+# (B) standardised effects of all predictors (continuous variables per 1 SD)
+fit_z <- lm(expr ~ z_PMI + z_age + sex + z_pH + diagnosis, data = d)
+lab <- c(z_PMI = "PMI (per SD)", z_age = "Age (per SD)", sexF = "Sex (F vs M)",
+         z_pH = "Brain pH (per SD)",
+         `diagnosisMajor Depression` = "Major depression vs control",
+         `diagnosisBipolar Disorder` = "Bipolar disorder vs control",
+         diagnosisSchizophrenia      = "Schizophrenia vs control")
+pB <- tidy(fit_z, conf.int = TRUE) |>
+  filter(term != "(Intercept)") |>
+  mutate(term = factor(lab[term], levels = rev(lab))) |>
+  ggplot(aes(estimate, term)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high)) +
+  labs(x = paste0("Change in ", gene_label, " log2 CPM (95% CI)"), y = NULL)
+
+fig_p2 <- plot_grid(pA, pB, labels = "AUTO", rel_widths = c(1.1, 1))
+fig_p2
+```
+
+```{r p2-save, eval=FALSE}
+dir.create("figures", showWarnings = FALSE)
+ggsave("figures/Fig2_PMI_EGR1.png", fig_p2, width = 6.5, height = 3, dpi = 300)
+```
+
+### 8. Software versions and citations
+
+```{r p2-citations, eval=FALSE}
+pkgs <- c("edgeR", "car", "lmtest")
+R.version.string
+data.frame(package = pkgs,
+           version = sapply(pkgs, function(p) as.character(packageVersion(p))),
+           row.names = NULL)
+citation()
+for (p in pkgs) { cat("\n=====", p, "=====\n"); print(citation(p)) }
+```
+
+```{r p2-session}
+sessionInfo()
+```
+
